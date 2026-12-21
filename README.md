@@ -1,85 +1,61 @@
 # STC - Syncthing Cli
 
 Stc is a command line tool for [Syncthing](https://syncthing.net/).
-It can be used to quickly check status of Syncthing from a terminal / command line
-without need of a Web Browser. For example on a remote machine over ssh, without port
-forwarding or if you have large number of machines to query. Also run from a script,
-crontab, scheduled task, etc.
+It shows the status of Syncthing in a terminal, without a web browser.
+Use it over ssh, in scripts, in crontab or for many machines.
 
 ```
 $ stc
-Host      Uptime    Version
-homenas   2 weeks   v1.19.0
+Host     Uptime   Version
+homenas  2 weeks  v2.2.0
 
-Folder    Paused   State   Global   Local
-pics      false    idle    37 GB    37 GB
-docs      false    idle    4 GB     4 GB
-backups   false    idle    86 GB    86 GB
+Folder   Status   Sync     Global   Local    Needs
+pics     idle     100.0%   37 GB    37 GB    0 B
+docs     idle     100.0%   4 GB     4 GB     0 B
 
-Device          Paused    Conn   Sync%   Download  Upload
-office          false     true   100.0%  11 kB     11 kB
-laptop          false     false  83.2%   0 B       0 B
-jakob-home      false     true   100.0%  89 MB     447 kB
-backup-nas      false     true   100.0%  6.3 kB    7.0 kB
-*homenas        false     true   100.0%  0 B       0 B
+Device    Status   Sync     Download  Upload   Needs
+office    OK       100.0%   11 kB     11 kB    0 B
+laptop    Offline  83.2%    0 B       0 B      1.2 GB
+*homenas  Myself   100.0%   0 B       0 B      0 B
+
+Recent changes
+Time                 Folder   Action    Type     Path         By
+2026-12-21 01:54:26  docs     modified  file     notes.txt    local
+2026-12-21 01:54:30  docs     deleted   file     old.txt      office
 ```
 
-## Usage
+## Quick start
 
-```sh
-$ stc [flags] [commands]
-```
+Run `stc` on the Syncthing machine. It reads the API key and URL from Syncthing's `config.xml`.
 
-### Easy Mode
+## Connection
 
-Run `stc` and it will by default look for the Syncthing config file in a
-`syncthing` folder in your user configuration directory. This is usually
-`~/.config/syncthing` on Linux, `~/Library/Application Support/Syncthing` on
-macOS and `%APPDATA%\Syncthing` on Windows.
+Stc takes the API key and URL from the first of these:
 
-If SyncThing isn't installed there, you can also place `stc` binary in Syncthing
-home directory and run it from there, or specify it with `--homedir=/path..`.
-Stc will try to find the URL and API Key on it's own.
+| Source | API key | URL |
+|---|---|---|
+| Flags | `--apikey` | `--target` |
+| Stc variables | `STC_APIKEY` | `STC_TARGET` |
+| Syncthing variables | `STGUIAPIKEY` | `STGUIADDRESS` |
+| Old variable | `APIKEY` | |
+| `config.xml` | `<apikey>` | `<address>` |
 
-### Advanced / Remote Mode
-
-Stc takes `--apikey=xxx` and `--target=http://...` flags to connect to a
-Syncthing service. The API Key can be obtained from the Syncthing Web UI
-(Settings:General tab) or from `config.xml` file.
-
-API Key can also be specified by `APIKEY` environmental variable.
-
-If you place `stc` binary in the Syncthing home folder or specify `--homedir`
-flag, it will try to obtain the right values from `config.xml`.
-
-If you use TLS/SSL/https without valid certificate you can use the flag
-`--ignore_cert_errors` to suppress the errors. This is considered very insecure.
-
-### JSON output
-
-`stc json_dump` prints the same folder and device info as the default command, but in JSON format for more reliable use in scripts. `jq` is a great option for processing output.
-
-Examples
-
-List all folders which are actively syncing
-`stc json_dump | jq '.folders[] | select(.status | contains("idle") | not)'`
-
-Display the device with the greatest count of uploaded bytes:
-`stc json_dump | jq '.devices | sort_by(.uploadedBytes) | last'`
+- Stc finds `config.xml` where Syncthing does, also from `STHOMEDIR` and `STCONFDIR`. Or give `--homedir`.
+- The URL can be `http://host:port`, `https://host:port` or a unix socket: `unix:///path/to/socket`.
+- `--ignore_cert_errors` ignores https certificate errors. This is not secure.
 
 ## Flags
 
 ```text
   --apikey              - Syncthing API Key
   --target              - URL of the Syncthing target
-  --homedir             - Path of Syncthing home directory, if specified stc
-                          will try to find apikey and target from config.xml
+  --homedir             - Syncthing home directory, to read config.xml
   --ignore_cert_errors  - Ignore cert errors while using https/SSL/TLS
-  --since               - Limit of items to return when returning lists
-  --limit               - ID of item to start from when returning lists
+  --limit               - Limit of items to return when returning lists
+  --since               - ID of item to start from when returning lists
 ```
 
-## Arguments / Commands
+## Commands
 
 ```text
   log            - print syncthing 'recent' log
@@ -89,6 +65,8 @@ Display the device with the greatest count of uploaded bytes:
   clear_errors   - clear errors in the web UI
   post_error     - posts a custom error message in the web UI
   folder_errors  - prints folder errors from scan or pull
+  folder_pause   - pause specified folder
+  folder_resume  - unpause specified folder
   id             - print ID of this node
   reset_db       - reset the database / file index
   rescan         - rescan a folder or 'all'
@@ -96,16 +74,29 @@ Display the device with the greatest count of uploaded bytes:
   revert         - revert local changes for a receive-only folder (LocAdds)
   events [types] - prints a json list of latest events, [types] is a comma-delimited list of events
                    see https://docs.syncthing.net/dev/events.html#event-types for a list of event types
+  changes        - print recently changed files, local and remote
   json_dump      - prints a json object with device and folder info, for easier parsing in scripts
 ```
 
-## Installation
+## JSON output
 
-`go install github.com/tenox7/stc@latest`
+`stc json_dump` prints the folders and devices as JSON. Use `jq` to read it.
 
-### Download binaries
+- Folders that are not idle: `stc json_dump | jq '.folders[] | select(.status != "idle")'`
+- Folder names and paths: `stc json_dump | jq -r '.folders[] | "\(.folderName) \(.folderPath)"'`
+- Device with the most upload: `stc json_dump | jq '.devices | sort_by(.uploadedBytes) | last'`
 
-See [Releases](https://github.com/tenox7/stc/releases)
+## Install
+
+- `go install github.com/tenox7/stc@latest`
+- Or download a binary from [Releases](https://github.com/tenox7/stc/releases), for the systems Syncthing runs on.
+
+## Build
+
+```sh
+make          # stc for this system
+make cross    # all systems, in dist/
+```
 
 ## Legal
 
