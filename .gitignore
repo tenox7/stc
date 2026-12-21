@@ -1,1 +1,3 @@
-stc
+/stc
+/dist
+/.env

@@ -1,0 +1,64 @@
+# Release builds of stc: https://goreleaser.com
+#   goreleaser release --snapshot --clean   builds all of them in dist/, publishes nothing
+#   make release                            the release of the tag on HEAD (see the Makefile)
+version: 2
+project_name: stc
+
+builds:
+  - main: .
+    binary: stc
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.GitTag={{ .Version }}
+    # macOS programs are signed and notarized, on the Mac that makes the release.
+    hooks:
+      post:
+        - cmd: sh tools/macsign.sh {{ .Os }} "{{ .Path }}"
+          output: true
+    # The systems Syncthing has releases for. MIPS without FPU (softfloat).
+    targets:
+      - darwin_amd64
+      - darwin_arm64
+      - linux_386
+      - linux_amd64
+      - linux_arm_6
+      - linux_arm64
+      - linux_loong64
+      - linux_mips_softfloat
+      - linux_mipsle_softfloat
+      - linux_mips64_softfloat
+      - linux_mips64le_softfloat
+      - linux_ppc64le
+      - linux_riscv64
+      - linux_s390x
+      - windows_386
+      - windows_amd64
+      - windows_arm64
+      - freebsd_386
+      - freebsd_amd64
+      - freebsd_arm_6
+      - freebsd_arm64
+      - openbsd_amd64
+      - openbsd_arm64
+      - netbsd_amd64
+      - illumos_amd64
+
+# The programs as they are, no archives: stc-linux-amd64, stc-windows-arm64.exe ...
+archives:
+  - formats: [binary]
+    name_template: "{{ .ProjectName }}-{{ .Os }}-{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}"
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-dev"
+
+# The notes of a release are written by hand: goreleaser keeps them.
+changelog:
+  disable: true
+release:
+  mode: keep-existing

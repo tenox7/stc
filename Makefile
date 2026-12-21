@@ -1,27 +1,32 @@
 NAME := stc
 GIT_TAG=$(shell git describe --tags --always --dirty)
-LDFLAGS=-ldflags "-X main.GitTag=$(GIT_TAG)"
+LDFLAGS=-ldflags "-s -w -X main.GitTag=$(GIT_TAG)"
+# The names for signing the macOS programs of a release (.env.example): in .env, not in git.
+-include .env
+
+.PHONY: all test cross release clean
 
 all: $(NAME)
-$(NAME): *.go
-	go build $(LDFLAGS) -o $(NAME) .
+$(NAME): *.go api/*.go
+	go build -trimpath $(LDFLAGS) -o $(NAME) .
 
+test:
+	go vet ./...
+	go test ./...
+
+# The programs for all systems in dist/ (.goreleaser.yaml), unsigned, not published.
 cross:
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-linux .
-	GOOS=linux GOARCH=arm go build $(LDFLAGS) -a -o $(NAME)-arm-linux .
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -a -o $(NAME)-arm64-linux .
-	GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-macos .
-	GOOS=darwin GOARCH=arm64 go build $(LDFLAGS) -a -o $(NAME)-arm64-macos .
-	GOOS=freebsd GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-freebsd .
-	GOOS=openbsd GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-openbsd .
-	GOOS=netbsd GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-netbsd .
-	GOOS=solaris GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-solaris .
-	GOOS=aix GOARCH=ppc64 go build $(LDFLAGS) -a -o $(NAME)-ppc64-aix .
-	GOOS=plan9 GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-plan9 .
-	GOOS=plan9 GOARCH=arm go build $(LDFLAGS) -a -o $(NAME)-arm-plan9 .
-	GOOS=windows GOARCH=amd64 go build $(LDFLAGS) -a -o $(NAME)-amd64-win64.exe
-	GOOS=windows GOARCH=arm64 go build $(LDFLAGS) -a -o $(NAME)-arm64-win64.exe
-	GOOS=windows GOARCH=386 go build $(LDFLAGS) -a -o $(NAME)-arm64-win32.exe
+	goreleaser release --snapshot --clean
+
+# A release, made on a Mac: all changes committed and pushed, then
+#   git tag X.Y.Z && git push origin X.Y.Z && make release
+# goreleaser builds the programs for all systems (.goreleaser.yaml), signs and
+# notarizes the macOS ones (tools/macsign.sh) and puts them on the GitHub release.
+release:
+	@test -n "$(DEV_ID)" || { echo "DEV_ID is not set: copy .env.example to .env and fill it in"; exit 1; }
+	@test -n "$(NOTARY_PROFILE)" || { echo "NOTARY_PROFILE is not set: copy .env.example to .env and fill it in"; exit 1; }
+	@GITHUB_TOKEN="$$(gh auth token)" DEV_ID="$(DEV_ID)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
+		goreleaser release --clean $(ARGS)
 
 clean:
-	rm -f stc stc-*
+	rm -rf $(NAME) dist
