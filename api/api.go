@@ -1,13 +1,18 @@
 package api
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/go-resty/resty/v2"
 )
@@ -20,6 +25,7 @@ type StConfig struct {
 	Folders []struct {
 		ID     string `json:"id"`
 		Label  string `json:"label"`
+		Path   string `json:"path"`
 		Paused bool   `json:"paused"`
 		Type   string `json:"type"`
 	} `json:"folders"`
@@ -87,16 +93,32 @@ func apiError(e interface{}) error {
 	return fmt.Errorf("%v (%v:%v): %v", runtime.FuncForPC(pc).Name(), filepath.Base(fi), li, e)
 }
 
-func IgnoreCertErrors() {
-	c.SetTransport(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
-}
-
-func SetApiKeyTarget(a, t string) error {
-	if a == "" || t == "" {
+// Setup points the client to a Syncthing target: http(s)://host:port, or
+// unix:///path/to/socket (unixs:// for TLS on the socket). insecure ignores
+// TLS certificate errors.
+func Setup(apiKey, target string, insecure bool) error {
+	if apiKey == "" || target == "" {
 		return fmt.Errorf("apikey and target must be specified")
 	}
-	c.SetHeader("X-API-Key", a)
-	c.SetBaseURL(t + "/rest/")
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if insecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	base := strings.TrimRight(target, "/")
+	if u, err := url.Parse(base); err == nil && (u.Scheme == "unix" || u.Scheme == "unixs") {
+		sock := u.Host + u.Path
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}
+		base = "http://localhost"
+		if u.Scheme == "unixs" {
+			base = "https://localhost"
+		}
+	}
+	c.SetTransport(tr)
+	c.SetHeader("X-API-Key", apiKey)
+	c.SetBaseURL(base + "/rest/")
 	return nil
 }
 
@@ -355,18 +377,108 @@ func Revert(folderID string) error {
 	return nil
 }
 
-func Events(event_types string, limit int, since int) (string, error) {
-	r, err := c.R().
-		SetQueryString("events=" + event_types).
-		SetQueryString(fmt.Sprintf("since=%d", since)).
-		SetQueryString(fmt.Sprintf("limit=%d", limit)).
-		Get("events")
+// Event is one Syncthing event. Data depends on Type.
+type Event struct {
+	ID       int             `json:"id"`
+	GlobalID int             `json:"globalID"`
+	Time     time.Time       `json:"time"`
+	Type     string          `json:"type"`
+	Data     json.RawMessage `json:"data"`
+}
+
+// DiskEvent is the data of a LocalChangeDetected or RemoteChangeDetected event.
+type DiskEvent struct {
+	FolderID   string `json:"folderID"`
+	Label      string `json:"label"`
+	Action     string `json:"action"`
+	Type       string `json:"type"`
+	Path       string `json:"path"`
+	ModifiedBy string `json:"modifiedBy"`
+}
+
+var diskEvents = map[string]bool{"LocalChangeDetected": true, "RemoteChangeDetected": true}
+
+// getEvents asks for events after since. A timeout below 0 is the Syncthing
+// default (60s): with nothing new, Syncthing waits that long for an event.
+func getEvents(path string, limit, since, timeout int) ([]Event, error) {
+	q := fmt.Sprintf("since=%d&limit=%d", since, limit)
+	if timeout >= 0 {
+		q += fmt.Sprintf("&timeout=%d", timeout)
+	}
+	r, err := c.R().SetQueryString(q).Get(path)
 	if err != nil {
-		return "", apiError(err)
+		return nil, apiError(err)
 	}
 	if r.IsError() {
-		return "", apiError(r.Status())
+		return nil, apiError(r.Status())
 	}
+	evs := []Event{}
+	if err := json.Unmarshal(r.Body(), &evs); err != nil {
+		return nil, apiError(err)
+	}
+	return evs, nil
+}
 
-	return r.String(), nil
+// Events returns the events of the given types (comma separated; all if empty).
+// For a request with an event filter, Syncthing makes a new subscription that
+// has no history, so stc asks for all events and filters them itself.
+// Syncthing keeps the disk events (LocalChangeDetected, RemoteChangeDetected)
+// apart from the others: they can not be mixed in one request.
+// With since 0, Syncthing does not wait for new events.
+func Events(types string, limit, since int) ([]Event, error) {
+	want := map[string]bool{}
+	disk := 0
+	for _, t := range strings.Split(types, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" || want[t] {
+			continue
+		}
+		want[t] = true
+		if diskEvents[t] {
+			disk++
+		}
+	}
+	path := "events"
+	if disk > 0 {
+		if disk < len(want) {
+			return nil, fmt.Errorf("LocalChangeDetected and RemoteChangeDetected can not be mixed with other event types")
+		}
+		path = "events/disk"
+	}
+	timeout := -1
+	if since == 0 {
+		timeout = 0
+	}
+	if len(want) == 0 {
+		return getEvents(path, limit, since, timeout)
+	}
+	evs, err := getEvents(path, 0, since, timeout)
+	if err != nil {
+		return nil, err
+	}
+	out := []Event{}
+	for _, e := range evs {
+		if want[e.Type] {
+			out = append(out, e)
+		}
+	}
+	if limit > 0 && limit < len(out) {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// DiskEvents returns the last file changes, local and remote, oldest first.
+func DiskEvents(limit int) ([]Event, []DiskEvent, error) {
+	evs, err := getEvents("events/disk", limit, 0, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	des := make([]DiskEvent, len(evs))
+	for i, e := range evs {
+		if err := json.Unmarshal(e.Data, &des[i]); err != nil {
+			return nil, nil, apiError(err)
+		}
+	}
+	return evs, des, nil
 }

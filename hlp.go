@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tenox7/stc/api"
 )
@@ -33,6 +34,7 @@ func usage() {
 		"  revert         - revert local changes for a receive-only folder (LocAdds)\n"+
 		"  events [types] - prints a json list of latest events, [types] is a comma-delimited list of events\n"+
 		"                   see https://docs.syncthing.net/dev/events.html#event-types for a list of event types\n"+
+		"  changes        - print recently changed files, local and remote\n"+
 		"  json_dump      - prints a json object with device and folder info, for easier parsing in scripts\n",
 	)
 }
@@ -43,9 +45,10 @@ func printVer() {
 
 // cfg determines the final API key and target URL.
 // The order of precedence for each value is:
-// 1. Command-line flag (e.g., -apikey, -target)
-// 2. Environment variables
-// 3. Value from config.xml
+//  1. Command-line flag (e.g., -apikey, -target)
+//  2. Environment variables: STC_APIKEY, STC_TARGET, then Syncthing's own
+//     STGUIAPIKEY, STGUIADDRESS, then APIKEY
+//  3. Value from config.xml
 func cfg(apiKeyFlag, targetFlag, homeDirFlag string) (string, string, error) {
 	// 1. Start by loading values from the config file to establish a baseline.
 	apiKeyFromFile, targetFromFile, cfgErr := readConfigXML(homeDirFlag)
@@ -55,13 +58,16 @@ func cfg(apiKeyFlag, targetFlag, homeDirFlag string) (string, string, error) {
 	finalTarget := targetFromFile
 
 	// 3. Override with environment variables if they are set.
-	if envKey := os.Getenv("STC_APIKEY"); envKey != "" {
-		finalAPIKey = envKey
-	} else if envKey := os.Getenv("APIKEY"); envKey != "" {
-		finalAPIKey = envKey
+	for _, e := range []string{"STC_APIKEY", "STGUIAPIKEY", "APIKEY"} {
+		if v := os.Getenv(e); v != "" {
+			finalAPIKey = v
+			break
+		}
 	}
-	if envTarget := os.Getenv("STC_TARGET"); envTarget != "" {
-		finalTarget = envTarget
+	if v := os.Getenv("STC_TARGET"); v != "" {
+		finalTarget = v
+	} else if v := os.Getenv("STGUIADDRESS"); v != "" {
+		finalTarget = stGUIAddress(v)
 	}
 
 	// 4. Override with command-line flags, as they have the highest precedence.
@@ -122,12 +128,44 @@ func readConfigXML(homeDir string) (string, string, error) {
 		return x.GUI.ApiKey, "", nil
 	}
 
-	scheme := "http://"
-	if x.GUI.UseTLS {
-		scheme = "https://"
-	}
+	return x.GUI.ApiKey, guiURL(x.GUI.Address, x.GUI.UseTLS), nil
+}
 
-	return x.GUI.ApiKey, scheme + x.GUI.Address, nil
+// guiURL makes a target URL of a GUI address from config.xml, the same way
+// Syncthing does: a path is a unix socket, a listen-on-all address is localhost.
+func guiURL(addr string, useTLS bool) string {
+	if strings.HasPrefix(addr, "/") {
+		if useTLS {
+			return "unixs://" + addr
+		}
+		return "unix://" + addr
+	}
+	switch {
+	case strings.HasPrefix(addr, ":"):
+		addr = "127.0.0.1" + addr
+	case strings.HasPrefix(addr, "0.0.0.0:"):
+		addr = "127.0.0.1" + addr[7:]
+	case strings.HasPrefix(addr, "[::]:"):
+		addr = "[::1]" + addr[4:]
+	}
+	if useTLS {
+		return "https://" + addr
+	}
+	return "http://" + addr
+}
+
+// stGUIAddress makes a target URL of $STGUIADDRESS, as Syncthing reads it:
+// host:port, http(s)://host:port, or unix(s):///path/to/socket.
+func stGUIAddress(s string) string {
+	scheme, addr, ok := strings.Cut(s, "://")
+	if !ok {
+		return guiURL(s, false)
+	}
+	if strings.HasPrefix(scheme, "unix") {
+		return s
+	}
+	addr, _, _ = strings.Cut(addr, "/")
+	return guiURL(addr, scheme == "https")
 }
 
 // findCfgFile searches for config.xml in standard Syncthing locations.
@@ -143,19 +181,32 @@ func findCfgFile(homeDir string) (string, error) {
 		return "", fmt.Errorf("config.xml not found in specified homedir %s: %w", homeDir, os.ErrNotExist)
 	}
 
-	// Create a list of potential directories to check.
+	// Create a list of potential directories to check, in the order Syncthing
+	// looks for its config: its environment variables first.
 	dirsToCheck := []string{}
-	userHomeDir, err := os.UserHomeDir()
-	if err == nil {
-		// New default config dir (as of syncthing v1.29.3)
-		dirsToCheck = append(dirsToCheck, filepath.Join(userHomeDir, ".local", "state", "syncthing"))
-		// Try Windows Scoop persist
-		dirsToCheck = append(dirsToCheck, filepath.Join(userHomeDir, "scoop", "persist", "syncthing", "config"))
+	for _, e := range []string{"STCONFDIR", "STHOMEDIR"} {
+		if d := os.Getenv(e); d != "" {
+			dirsToCheck = append(dirsToCheck, d)
+		}
+	}
+	// Legacy config dir, used by Syncthing if a config is there
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		dirsToCheck = append(dirsToCheck, filepath.Join(d, "syncthing"))
 	}
 	userCfgDir, err := os.UserConfigDir()
 	if err == nil {
-		// Older default config dir
-		dirsToCheck = append(dirsToCheck, filepath.Join(userCfgDir, "syncthing"))
+		// ~/.config/syncthing, ~/Library/Application Support/Syncthing, %AppData%\Syncthing
+		dirsToCheck = append(dirsToCheck, filepath.Join(userCfgDir, "syncthing"), filepath.Join(userCfgDir, "Syncthing"))
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(d) {
+		dirsToCheck = append(dirsToCheck, filepath.Join(d, "syncthing"))
+	}
+	userHomeDir, err := os.UserHomeDir()
+	if err == nil {
+		// New default config dir (as of syncthing v1.27.0)
+		dirsToCheck = append(dirsToCheck, filepath.Join(userHomeDir, ".local", "state", "syncthing"))
+		// Try Windows Scoop persist
+		dirsToCheck = append(dirsToCheck, filepath.Join(userHomeDir, "scoop", "persist", "syncthing", "config"))
 	}
 	userCacheDir, err := os.UserCacheDir()
 	if err == nil {

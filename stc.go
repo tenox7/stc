@@ -28,7 +28,9 @@ var (
 )
 
 type SyncFolder struct {
+	ID     string  `json:"folderID"`
 	Name   string  `json:"folderName"`
+	Path   string  `json:"folderPath"`
 	Status string  `json:"status"`
 	Sync   float64 `json:"syncPercentDone"`
 	Global uint64  `json:"globalBytes"`
@@ -135,12 +137,56 @@ func dash() error {
 
 	t.Flush()
 
+	evs, des, err := api.DiskEvents(5)
+	if err != nil {
+		return err
+	}
+	if len(evs) > 0 {
+		fmt.Fprintf(t, "\nRecent changes\n")
+		printChanges(t, cfg, evs, des)
+	}
+
+	return nil
+}
+
+// printChanges prints file changes in a table: when, folder, what, file, by whom.
+func printChanges(t *tabwriter.Writer, cfg api.StConfig, evs []api.Event, des []api.DiskEvent) {
+	devs := map[string]string{}
+	for _, d := range cfg.Devices {
+		if len(d.DeviceID) >= 7 {
+			devs[d.DeviceID[:7]] = d.Name
+		}
+	}
+	fmt.Fprintf(t, "Time\tFolder\tAction\tType\tPath\tBy\n")
+	for i, d := range des {
+		by := "local"
+		if evs[i].Type == "RemoteChangeDetected" {
+			by = d.ModifiedBy
+			if n, ok := devs[d.ModifiedBy]; ok {
+				by = n
+			}
+		}
+		fmt.Fprintf(t, "%v\t%v\t%v\t%v\t%v\t%v\n",
+			evs[i].Time.Local().Format("2006-01-02 15:04:05"),
+			d.Label, d.Action, d.Type, d.Path, by)
+	}
+	t.Flush()
+}
+
+func changes(limit int) error {
+	cfg, err := api.GetConfig()
+	if err != nil {
+		return err
+	}
+	evs, des, err := api.DiskEvents(limit)
+	if err != nil {
+		return err
+	}
+	printChanges(tabwriter.NewWriter(os.Stdout, 9, 0, 2, ' ', tabwriter.TabIndent), cfg, evs, des)
 	return nil
 }
 
 func getFolderInfoAsStruct(cfg api.StConfig) ([]SyncFolder, error) {
-	dumpErrors(true)
-
 	st, err := api.GetSysStatus()
 	if err != nil {
 		return nil, err
@@ -170,7 +216,9 @@ func getFolderInfoAsStruct(cfg api.StConfig) ([]SyncFolder, error) {
 		}
 		folders = append(folders,
 			SyncFolder{
+				ID:     f.ID,
 				Name:   f.Label,
+				Path:   f.Path,
 				Status: fStatus(f.Paused, f.Type, fs.State, fs.Errors, fs.ReceiveOnlyTotalItems, fs.NeedTotalItems),
 				Sync:   co.Completion,
 				Global: fs.GlobalBytes,
@@ -351,12 +399,16 @@ func folderErrors(fName string) error {
 	return nil
 }
 
-func events(event_types string, limit int, since int) error {
-	events, err := api.Events(event_types, limit, since)
+func events(eventTypes string, limit int, since int) error {
+	evs, err := api.Events(eventTypes, limit, since)
 	if err != nil {
 		return err
 	}
-	fmt.Println(events)
+	j, err := json.MarshalIndent(evs, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(j))
 	return nil
 }
 
@@ -374,13 +426,9 @@ func main() {
 		log.Fatal("apikey and target flags not specified, config file: ", err)
 	}
 
-	err = api.SetApiKeyTarget(a, t)
+	err = api.Setup(a, t, *igCert)
 	if err != nil {
 		log.Fatal(err)
-	}
-
-	if *igCert {
-		api.IgnoreCertErrors()
 	}
 
 	switch flag.Arg(0) {
@@ -414,6 +462,8 @@ func main() {
 		err = api.PauseFolder(flag.Arg(1), false)
 	case "events":
 		err = events(flag.Arg(1), *limit, *since)
+	case "changes":
+		err = changes(*limit)
 	case "json_dump":
 		err = dumpDashAsJson()
 	default:
